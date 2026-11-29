@@ -6,7 +6,7 @@
 """Fast Fuji-look pipeline for 1..N photos (target: 100 RAWs < 60 s on an M4).
 
 Usage:
-  uv run run.py INPUTS... -o OUT_DIR [--look street] [--size 2048] [--verify sample|full|none]
+  uv run run.py INPUTS... -o OUT_DIR [--look street] [--size 0] [--verify sample|full|none]
                 [--reference REF ...] [look knobs: --strength --brightness --zone ...] [--grain [AMOUNT]]
 
 Film grain is OFF by default; --grain adds the look's grain (only when the user asks for it).
@@ -18,8 +18,10 @@ What makes it fast (measured on M4 / darktable 5.6, 24 MP ARW):
   * darktable's grain module costs ~0.7 s of the ~1.1 s pipeline at 2048 px.
     darktable renders everything *except* grain; grain is added in numpy from a
     pre-computed noise tile (~20 ms), calibrated to match darktable's grain.
-  * --size N renders with --hq false (pipeline runs at output size): ~3x faster
-    than full-res. --size 0 = full resolution (slow path, for prints).
+  * --size 0 (the default) renders at the sensor's full resolution, so the output
+    has the same pixel dimensions as the input. --size N (e.g. 2048) renders with
+    --hq false (pipeline runs at output size): ~3x faster and ~8x smaller files,
+    good for screen/sharing only - say so when you use it.
   * Verification is tiered: cheap absolute checks on every output (history,
     black floor, clipping, chroma, shadow colour) + full before/after checks on
     every JPEG input and on a sample of RAWs (darktable default render as the
@@ -368,6 +370,8 @@ def write_summary(results, rep, a, timing):
     lines = [f"# Fuji look run: look={a.look} files={n} pass={npass} fail={n - npass}  "
              f"(full before/after verify on {nfull}, absolute checks on all)",
              "", "Timing: " + ", ".join(f"{k} {v:.1f}s" for k, v in timing.items()), "",
+             f"Parallelism: {a.procs} darktable x {a.workers} post workers"
+             + (f" ({a.memnote})" if getattr(a, "memnote", None) else ""), "",
              f"Output: JPEG quality {a.quality}, 4:4:4, optimised Huffman, ICC/EXIF/XMP kept; "
              f"long edge {a.size or 'full'} px{' (hq)' if a.hq else ''}; grain {f'x{a.grain:g}' if a.grain > 0 else 'off'}; "
              f"avg {sum(r['metrics'].get('jpeg_bytes', 0) for r in results) / max(1, sum('jpeg_bytes' in r['metrics'] for r in results)) / 1e6:.1f} MB/file", "",
@@ -399,9 +403,48 @@ def write_summary(results, rep, a, timing):
     lines += ["", "## Failure counts (hard)"] + [f"- {k}: {v}" for k, v in sorted(fails.items(), key=lambda x: -x[1])]
     lines += ["", "## Warning counts"] + [f"- {k}: {v}" for k, v in sorted(warns.items(), key=lambda x: -x[1])]
     (rep / "summary.md").write_text("\n".join(lines) + "\n")
-    run = dict(look=a.look, grain=a.grain, size=a.size, quality=a.quality, verify=a.verify, auto=a.auto)  # for gallery.py
+    run = dict(look=a.look, grain=a.grain, size=a.size, quality=a.quality, verify=a.verify, auto=a.auto,  # for gallery.py
+               procs=a.procs, workers=a.workers, memory=getattr(a, "memnote", None))
     (rep / "summary.json").write_text(json.dumps(dict(run=run, timing=timing, results=results), indent=1, default=str))
     return lines
+
+
+def available_gb():
+    """RAM the system can hand out now (free + inactive + speculative + purgeable pages),
+    in GB; None if unknown. macOS vm_stat; Linux /proc/meminfo MemAvailable."""
+    try:
+        if sys.platform == "darwin":
+            txt = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            page = int(txt.split("page size of")[1].split()[0])
+            v = {l.split(":")[0].strip(): int(l.split(":")[1].strip().rstrip(".")) for l in txt.splitlines()[1:] if ":" in l}
+            pages = sum(v.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
+            return pages * page / 2 ** 30
+        for l in open("/proc/meminfo"):
+            if l.startswith("MemAvailable:"):
+                return int(l.split()[1]) / 2 ** 20
+    except Exception:
+        pass
+    return None
+
+
+# darktable-cli peak RSS at full resolution (measured 2026-11-29, darktable 5.6.2, M4):
+# 1.7 GB for a 26 MP Sony ARW, 3.0 GB for 61 MP -> ~0.6 + 0.04 GB/MP; budgeted with headroom.
+DT_GB_BASE, DT_GB_PER_MP = 0.8, 0.05
+POST_GB_PER_MP = 0.03  # one post worker: 16-bit render + float copies for grain/verify
+
+
+def plan_parallelism(mp, size, want_procs, want_workers, avail):
+    """darktable processes and post workers that fit in RAM. On a 16 GB Mac with
+    4 iOS simulators open, 3 full-res darktable processes on 26 MP RAWs pushed
+    14 GB into swap and one photo took ~2 min instead of ~3 s (2026-11-28)."""
+    eff_mp = mp if size == 0 else min(mp, size * size / 1.5 / 1e6)
+    if avail is None:
+        return want_procs or 3, want_workers or 4, None
+    per_dt = DT_GB_BASE + DT_GB_PER_MP * eff_mp
+    procs = want_procs or max(1, min(3, int((avail * 0.85) // per_dt)))
+    left = max(0.0, avail * 0.85 - procs * per_dt)
+    workers = want_workers or max(1, min(4, int(left // max(0.3, POST_GB_PER_MP * eff_mp))))
+    return procs, workers, f"{avail:.1f} GB RAM available, ~{per_dt:.1f} GB per darktable at {eff_mp:.0f} MP"
 
 
 def main():
@@ -409,15 +452,17 @@ def main():
     ap.add_argument("inputs", nargs="+", help="files and/or folders")
     ap.add_argument("-o", "--outdir", required=True)
     FL.add_look_args(ap)
-    ap.add_argument("--size", type=int, default=2048, help="long edge in px (0 = full resolution, slow)")
+    ap.add_argument("--size", type=int, default=0, help="long edge in px; 0 (default) = the input's own resolution")
     ap.add_argument("--hq", action="store_true", help="full-res pipeline before downscaling (slower, marginally sharper)")
     ap.add_argument("--quality", type=int, default=100,
                     help="final JPEG quality (default 100 = best; always 4:4:4, ICC/EXIF/XMP kept)")
     ap.add_argument("--verify", choices=["sample", "full", "none"], default="sample")
     ap.add_argument("--sample", type=float, default=0.10, help="fraction of RAWs with a full before/after check")
     ap.add_argument("--reference", nargs="+", help="style reference images for ref-match checks")
-    ap.add_argument("--procs", type=int, default=3, help="parallel darktable-cli renderers")
-    ap.add_argument("--workers", type=int, default=4, help="post-processing workers")
+    ap.add_argument("--procs", type=int, default=None,
+                    help="parallel darktable-cli renderers (default: up to 3, fewer when RAM is short)")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="post-processing workers (default: up to 4, fewer when RAM is short)")
     ap.add_argument("--no-auto", dest="auto", action="store_false",
                     help="no per-photo scene analysis (same recipe for every photo)")
     ap.add_argument("--exposure", type=float, default=0.0, help="extra exposure in EV, added to the auto value")
@@ -488,6 +533,11 @@ def main():
     # render chunks: split procs between RAW and non-RAW groups
     groups = [(True, [it for it in items if it["raw"]]), (False, [it for it in items if not it["raw"]])]
     groups = [g for g in groups if g[1]]
+    mp = max([an.get("mp") or 0 for an in ans] + [24.0 if not a.auto else 0]) or 24.0
+    a.procs, a.workers, memnote = plan_parallelism(mp, a.size, a.procs, a.workers, available_gb())
+    a.memnote = memnote
+    if memnote:
+        print(f"parallelism: {a.procs} darktable x {a.workers} post workers ({memnote})", flush=True)
     nprocs = max(1, min(a.procs, len(items)))
     procs, chunks = [], []
     threads = max(2, (os.cpu_count() or 8) // nprocs + 1)
@@ -562,24 +612,35 @@ def main():
             pending = False
             for c in chunks:
                 done_proc = c["proc"].poll() is not None
-                while c["next"] < len(c["items"]):
-                    it = c["items"][c["next"]]
+                # darktable does not render a chunk in --import order (it went backwards in
+                # 2026-11 runs), so waiting for item k before k+1 held every TIFF back until
+                # the process ended (42 x 366 MB piled up on the drive). A TIFF is finished
+                # once darktable has started a later one (it first appeared after this one)
+                # or the process has exited, and the file is structurally complete.
+                seen = c.setdefault("seen", {})
+                now = time.time()
+                for it in c["items"]:
+                    if it.get("_picked"):
+                        continue
                     path = c["dir"] / (Path(it["feed"]).stem + ".tif")
-                    nxt_exists = c["next"] + 1 < len(c["items"]) and \
-                        (c["dir"] / (Path(c["items"][c["next"] + 1]["feed"]).stem + ".tif")).exists()
-                    if path.exists() and (nxt_exists or done_proc) and complete(path):
+                    if path.exists():
+                        seen.setdefault(it["name"], now)
+                    elif done_proc:  # render failed for this file
+                        results.append(dict(name=it["name"], src=it["src"], error="darktable render failed (see .work log)",
+                                            passed=False, checks=[], metrics={}))
+                        it["_picked"] = True; c["next"] += 1
+                        continue
+                    else:
+                        continue
+                    later = any(t > seen[it["name"]] for n, t in seen.items() if n != it["name"])
+                    if (later or done_proc) and complete(path):
                         it["_render"] = path
+                        it["_picked_at"] = round(time.time() - T0, 1)
                         if it["name"] in sample_names:
                             deferred.append(it)  # wait for its baseline
                         else:
                             futures.append(ex.submit(post, job_for(it, None if it["raw"] else "self")))
-                        c["next"] += 1
-                    elif done_proc and not path.exists():  # render failed for this file
-                        results.append(dict(name=it["name"], src=it["src"], error="darktable render failed (see .work log)",
-                                            passed=False, checks=[], metrics={}))
-                        c["next"] += 1
-                    else:
-                        break
+                        it["_picked"] = True; c["next"] += 1
                 if c["next"] < len(c["items"]) or not done_proc:
                     pending = True
             if pending:

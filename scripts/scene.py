@@ -270,6 +270,7 @@ def _small_linear_raw(path, bias=0.0, target=400):
     with rawpy.imread(str(path)) as r:
         a = r.postprocess(half_size=True, use_camera_wb=True, no_auto_bright=True, gamma=(1, 1),
                           output_bps=16, user_flip=0)
+    mp = a.shape[0] * a.shape[1] * 4 / 1e6  # half-size decode: full sensor = 4x the pixels
     if max(a.shape[:2]) >= 4 * target:  # statistics only: every 2nd pixel is plenty (4x less work)
         a = a[::2, ::2]
     clip = float((a.max(-1) >= 64200).mean())
@@ -279,7 +280,7 @@ def _small_linear_raw(path, bias=0.0, target=400):
     h, w = a.shape[:2]
     k = max(1, max(h, w) // target)
     a = a[:h // k * k, :w // k * k].reshape(h // k, k, w // k, k, 3).mean((1, 3), dtype=np.float32)
-    return a * np.float32(1 / 65535.0), clip, bright
+    return a * np.float32(1 / 65535.0), clip, bright, mp
 
 
 def analyze(path):
@@ -291,16 +292,17 @@ def analyze(path):
             exif, _, _ = read_meta(p, head=4 << 20)
             bias = float(exif.get("bias") or 0.0)
             try:
-                lin, clip, bright = _small_linear_raw(p, bias)
+                lin, clip, bright, mp = _small_linear_raw(p, bias)
             except Exception as e:  # unsupported by LibRaw: no auto plan
                 out.update(ev100=ev100(exif), note=f"raw decode failed ({type(e).__name__})")
                 return out
             Ys = _lum(lin) * 2 ** (0.7 - bias)  # what darktable's default exposure does
             x = np.log2(np.maximum(Ys, 1e-7))
-            out.update(kind="raw", bias=bias, clip=clip, bright=bright, xq=[float(np.percentile(x, q)) for q in Q])
+            out.update(kind="raw", bias=bias, clip=clip, bright=bright, mp=round(mp, 1), xq=[float(np.percentile(x, q)) for q in Q])
             Lpix = np.interp(x, TONE_X, TONE_Y)
         else:
             im = Image.open(p)
+            out["mp"] = round(im.size[0] * im.size[1] / 1e6, 1)
             exif = _pil_exif(im)
             im.draft("RGB", (800, 800))
             im = ImageOps.exif_transpose(im).convert("RGB")

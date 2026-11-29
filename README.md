@@ -67,14 +67,14 @@ python3 $S/scene.py photo.ARW                                     # lighting ana
 uv run $S/gallery.py out --title "Trip" --standalone             # before/after page: out/_gallery/index.html
 ```
 
-Outputs are written as `out/<name>_<look>.jpg`: 2048 px long edge by default (`--size 0` gives full resolution), JPEG quality 100 with 4:4:4 chroma, ICC profile and EXIF kept. The report is in `out/_report/`:
+Outputs are written as `out/<name>_<look>.jpg`: the input's own resolution by default (`--size 2048` for small screen copies), JPEG quality 100 with 4:4:4 chroma, ICC profile and EXIF kept. The report is in `out/_report/`:
 
 - `summary.md`: PASS/FAIL for each check, the auto corrections and why each was made, and timing.
 - `sheet.jpg`: contact sheet of the outputs.
 - `verify_sheet.jpg`: before/after pairs.
 - `summary.json`: the same, machine-readable.
 
-`gallery.py` turns an output folder into a before/after web page (`out/_gallery/`). The "before" is the camera JPEG when you shoot RAW+JPG (found next to the RAW, in its parent folder or `--camera-dir`; registered to the render with a scale + lens-distortion model, since the camera corrects lens distortion), the original for JPEG inputs, or darktable's default render. The web copies are 2048 px with EXIF (and GPS) removed. Without `--standalone` the page is an HTML fragment for Claude's Artifact publishing.
+`gallery.py` turns an output folder into a before/after web page (`out/_gallery/`). The "before" is the camera JPEG when you shoot RAW+JPG (found next to the RAW, in its parent folder or `--camera-dir`; registered to the render with a scale + lens-distortion model, since the camera corrects lens distortion), the original for JPEG inputs, or darktable's default render. The web copies are 2048 px with EXIF (and GPS) removed. Without `--standalone` the page is an HTML fragment. Keep galleries local (open the file or serve it on your own network); they contain your photos.
 
 ## Performance
 
