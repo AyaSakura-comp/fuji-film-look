@@ -3,7 +3,7 @@
 An agent skill (Claude Code, pi) that turns photos into Fujifilm-style film looks with **darktable**. It takes JPEG/PNG/TIFF or camera RAW (Sony ARW, NEF, CR3, RAF, DNG, …). For each photo it:
 
 1. reads the lighting (night, tungsten/sodium/neon, blown light boxes and signs, backlight, spotlit subjects on a dark set, haze, under- or over-exposure) and picks per-photo corrections;
-2. renders the look with `darktable-cli`;
+2. renders the look with `darktable-cli`, or, for the street look's Sony RAWs on an Apple Silicon Mac, with the same darktable modules ported to the Apple Neural Engine (about 5–9× faster at 61 MP);
 3. checks the result numerically against the look's signature (faded blacks, no new clipping, whites kept bright, colour shifts), and against your reference photos if you give some;
 4. writes a report with contact sheets;
 5. optionally builds a before/after gallery web page (`gallery.py`): a slider over the camera JPEG (registered to the render) or darktable's default render, with each photo's auto corrections.
@@ -23,7 +23,7 @@ Film grain is off by default; add it with `--grain` (or `--grain 0.5` for half).
 
 ## Requirements
 
-- **darktable 5.6.x**. This is a hard dependency: every photo is rendered by `darktable-cli`, and the module parameters are packed for darktable 5.6 module versions (tested on 5.6.2).
+- **darktable 5.6.x**. This is a hard dependency: `darktable-cli` renders every photo the Apple Neural Engine engine does not take, and the module parameters are packed for darktable 5.6 module versions (tested on 5.6.2).
   - darktable older than 5.6 is refused with install instructions.
   - A newer darktable runs, but prints a warning.
   - Homebrew's `darktable` cask has been disabled since 2026-09-01 because it fails the Gatekeeper check. `install.sh` downloads the official release instead.
@@ -94,6 +94,15 @@ How it gets there:
 
 See SKILL.md ("Why it is fast") for the measurements.
 
+**Apple Neural Engine engine** (`scripts/ane/`, Apple Silicon Macs, `--engine auto` by default): the street look's
+darktable 5.6.2 modules (raw front-end with RCD demosaic, tone equalizer, color zones, color balance rgb, sigmoid,
+shadows & highlights, local contrast, rgb curve, vignette) rewritten as native ANE programs (MIL compiled in memory,
+IOSurface I/O, no CoreML). 331 Sony A7CR 61 MP RAWs: 25 min (4.5 s per photo) instead of 3 h 56 min with
+darktable-cli on a 16 GB M4; against darktable's 16-bit render, 63–81% of pixels are identical and under 0.2% are
+more than one 8-bit level off. Other looks, look knobs, `--size`, non-RAW inputs, non-Sony RAWs and any photo the
+ANE engine fails on go to darktable-cli in the same run; `--engine darktable` turns it off. The first run builds a
+small ObjC bridge with the Xcode command line tools and compiles the ANE programs once (~1–2 min).
+
 ## Layout
 
 ```text
@@ -102,6 +111,7 @@ fuji-film-look/
 ├── install.sh            dependencies (darktable 5.6.x, uv) + skill link
 ├── scripts/
 │   ├── run.py            fast batch pipeline (1..N photos): analyse → render → grain → JPEG → verify → report
+│   ├── ane/              Apple Neural Engine engine for the street look (engine.py; darktable modules as MIL programs)
 │   ├── fuji_look.py      looks (LOOKS dict), darktable XMP builder, single-file renderer, darktable-cli lookup + version check
 │   ├── scene.py          per-photo lighting analysis and auto corrections
 │   ├── verify.py         numeric checks (CIELab), reference matching, comparison sheets

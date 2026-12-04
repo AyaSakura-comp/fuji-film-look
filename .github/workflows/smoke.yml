@@ -21,7 +21,7 @@ jobs:
 
       - name: Compile scripts and build every look's XMP (no darktable needed)
         run: |
-          python3 -m py_compile scripts/*.py
+          python3 -m py_compile scripts/*.py scripts/ane/*.py
           bash -n install.sh
           for look in classic-chrome classic-neg street portrait; do
             python3 scripts/fuji_look.py in.ARW --look "$look" --xmp-only "$RUNNER_TEMP/$look.xmp" >/dev/null
@@ -53,6 +53,12 @@ jobs:
 
       - name: Render + verify (classic-chrome, with grain)
         run: uv run scripts/run.py "$RUNNER_TEMP/in" -o "$RUNNER_TEMP/out/chrome" --look classic-chrome --grain --verify full
+
+      - name: Render street (Apple Neural Engine engine; a VM without an ANE must fall back to darktable-cli)
+        run: |
+          uv run scripts/run.py "$RUNNER_TEMP/in" -o "$RUNNER_TEMP/out/street" --look street --verify none
+          grep "^Engine:" "$RUNNER_TEMP/out/street/_report/summary.md"
+          test -s "$RUNNER_TEMP/out/street/DSC00018_street.jpg"
 
       - name: Before/after gallery (no camera JPEG -> darktable default render as the before)
         run: |

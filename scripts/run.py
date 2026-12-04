@@ -29,6 +29,13 @@ What makes it fast (measured on M4 / darktable 5.6, 24 MP ARW):
   * Post-processing (grain, JPEG encode, verification, thumbnails) runs in a
     process pool and overlaps with rendering.
 
+Apple Neural Engine (--engine auto, default): on an Apple Silicon Mac the street
+look's Sony RAWs (default knobs, full size) are rendered by native ANE programs
+(ane/engine.py: darktable 5.6.2's modules ported, ~4.5 s per 61 MP photo vs
+~20-40 s with darktable-cli) and go through the same post-processing as
+darktable's 16-bit renders. Everything else, and any photo the ANE engine fails
+on, is rendered by darktable-cli. --engine darktable turns it off.
+
 Different lighting (auto, default on): every photo is measured first (EXIF scene
 brightness + a 0.1 s half-size LibRaw decode, see scene.py) and gets its own
 XMP sidecar: exposure offset (night kept dark, low-key kept, underexposed
@@ -267,12 +274,19 @@ def jpeg_checks(path, quality, size, want_icc):
 def post(job):
     t0 = time.time()
     try:
-        data, im, arr = _read_render(job["render"])
+        if job.get("ane"):  # ANE engine: [H, W, 3] uint16 render + metadata it prepared (ICC, EXIF, XMP history)
+            meta = job["ane"]
+            arr = np.load(job["render"]).astype(np.float32)
+            arr *= np.float32(255.0 / 65535.0)
+            data = meta.get("xmp", b"")
+        else:
+            data, im, arr = _read_render(job["render"])
+            meta = None
         if job["amp"] > 0:
             seed = int(hashlib.md5(job["name"].encode()).hexdigest()[:8], 16)
             arr = add_grain(arr, job["amp"], job["floor"], seed, max(arr.shape[:2]) / 2048.0)
         out = Image.fromarray(np.clip(arr + 0.5, 0, 255).astype(np.uint8))
-        meta = jpeg_metadata(im)
+        meta = meta if meta is not None else jpeg_metadata(im)
         try:  # optimised Huffman needs the whole scan in one buffer: noisy q100 files reach ~3 bytes/px
             out.save(job["final"], quality=job["quality"], subsampling=0, optimize=True,
                      bufsize=out.size[0] * out.size[1] * 4 + (4 << 20), **meta)
@@ -315,10 +329,11 @@ def post(job):
             os.unlink(job["render"])  # 16-bit TIFFs are big (17 MB at 2048 px, ~200 MB full-res)
         return dict(name=job["name"], src=job["src"], final=job["final"], passed=V.passed(checks), plan=job["plan"],
                     full_verify=any(c["name"].startswith("faded blacks") for c in checks),
-                    checks=checks, metrics=metrics, post_s=round(time.time() - t0, 3),
+                    checks=checks, metrics=metrics, post_s=round(time.time() - t0, 3), engine=job.get("engine"),
                     thumb=job["thumb"], thumb_base=job["thumb_base"] if base is not None else None)
     except Exception as e:  # keep the batch going
-        return dict(name=job["name"], src=job["src"], error=repr(e), passed=False, checks=[], metrics={})
+        return dict(name=job["name"], src=job["src"], error=repr(e), passed=False, checks=[], metrics={},
+                    engine=job.get("engine"))
 
 
 # ----------------------------------------------------------------- main ---
@@ -372,6 +387,9 @@ def write_summary(results, rep, a, timing):
              "", "Timing: " + ", ".join(f"{k} {v:.1f}s" for k, v in timing.items()), "",
              f"Parallelism: {a.procs} darktable x {a.workers} post workers"
              + (f" ({a.memnote})" if getattr(a, "memnote", None) else ""), "",
+             f"Engine: {sum(r.get('engine') == 'ane' for r in results)} on the Apple Neural Engine, "
+             f"{sum(r.get('engine') != 'ane' for r in results)} with darktable-cli"
+             + (f" ({a.engine_note})" if getattr(a, "engine_note", None) else ""), "",
              f"Output: JPEG quality {a.quality}, 4:4:4, optimised Huffman, ICC/EXIF/XMP kept; "
              f"long edge {a.size or 'full'} px{' (hq)' if a.hq else ''}; grain {f'x{a.grain:g}' if a.grain > 0 else 'off'}; "
              f"avg {sum(r['metrics'].get('jpeg_bytes', 0) for r in results) / max(1, sum('jpeg_bytes' in r['metrics'] for r in results)) / 1e6:.1f} MB/file", "",
@@ -404,7 +422,9 @@ def write_summary(results, rep, a, timing):
     lines += ["", "## Warning counts"] + [f"- {k}: {v}" for k, v in sorted(warns.items(), key=lambda x: -x[1])]
     (rep / "summary.md").write_text("\n".join(lines) + "\n")
     run = dict(look=a.look, grain=a.grain, size=a.size, quality=a.quality, verify=a.verify, auto=a.auto,  # for gallery.py
-               procs=a.procs, workers=a.workers, memory=getattr(a, "memnote", None))
+               procs=a.procs, workers=a.workers, memory=getattr(a, "memnote", None),
+               engine=a.engine, engine_note=getattr(a, "engine_note", None),
+               ane=sum(r.get("engine") == "ane" for r in results))
     (rep / "summary.json").write_text(json.dumps(dict(run=run, timing=timing, results=results), indent=1, default=str))
     return lines
 
@@ -433,18 +453,24 @@ DT_GB_BASE, DT_GB_PER_MP = 0.8, 0.05
 POST_GB_PER_MP = 0.03  # one post worker: 16-bit render + float copies for grain/verify
 
 
-def plan_parallelism(mp, size, want_procs, want_workers, avail):
+def plan_parallelism(mp, size, want_procs, want_workers, avail, dt_files=True, ane_gb=0.0):
     """darktable processes and post workers that fit in RAM. On a 16 GB Mac with
     4 iOS simulators open, 3 full-res darktable processes on 26 MP RAWs pushed
-    14 GB into swap and one photo took ~2 min instead of ~3 s (2026-11-28)."""
+    14 GB into swap and one photo took ~2 min instead of ~3 s (2026-11-28).
+    dt_files=False: every photo goes to the ANE engine (no darktable renderer);
+    ane_gb: RAM the ANE engine holds (2 photos in flight)."""
     eff_mp = mp if size == 0 else min(mp, size * size / 1.5 / 1e6)
     if avail is None:
-        return want_procs or 3, want_workers or 4, None
+        return (want_procs or 3) if dt_files else 0, want_workers or 4, None
     per_dt = DT_GB_BASE + DT_GB_PER_MP * eff_mp
-    procs = want_procs or max(1, min(3, int((avail * 0.85) // per_dt)))
-    left = max(0.0, avail * 0.85 - procs * per_dt)
+    budget = avail * 0.85 - ane_gb
+    procs = (want_procs or max(1, min(3, int(budget // per_dt)))) if dt_files else 0
+    left = max(0.0, budget - procs * per_dt)
     workers = want_workers or max(1, min(4, int(left // max(0.3, POST_GB_PER_MP * eff_mp))))
-    return procs, workers, f"{avail:.1f} GB RAM available, ~{per_dt:.1f} GB per darktable at {eff_mp:.0f} MP"
+    note = f"{avail:.1f} GB RAM available, ~{per_dt:.1f} GB per darktable at {eff_mp:.0f} MP"
+    if ane_gb:
+        note += f", ~{ane_gb:.1f} GB for the ANE engine"
+    return procs, workers, note
 
 
 def main():
@@ -466,6 +492,10 @@ def main():
     ap.add_argument("--no-auto", dest="auto", action="store_false",
                     help="no per-photo scene analysis (same recipe for every photo)")
     ap.add_argument("--exposure", type=float, default=0.0, help="extra exposure in EV, added to the auto value")
+    ap.add_argument("--engine", choices=["auto", "ane", "darktable"], default="auto",
+                    help="auto (default): Apple Neural Engine for Sony RAWs when the street look runs with default "
+                         "knobs at full size on an Apple Silicon Mac, darktable-cli for everything else; "
+                         "ane: also other Bayer RAWs; darktable: never the ANE")
     ap.add_argument("--keep-work", action="store_true")
     a = ap.parse_args()
 
@@ -518,6 +548,29 @@ def main():
         it["feed"] = str(link)
     amp, floor = FL.grain_spec(a)
 
+    # engine per photo: the Apple Neural Engine renders the street look's RAWs (same plan, same modules,
+    # ~4.5 s per 61 MP photo instead of ~20-40 s), darktable-cli everything else (ane/engine.py)
+    ANE, a.engine_note = None, None
+    if a.engine != "darktable":
+        sys.path.insert(0, str(HERE / "ane"))
+        import engine as ANE  # noqa: E402
+        ane_looks = ANE.LOOKS
+        why = ANE.look_unsupported(a)
+        if why is None:
+            ok, why = ANE.available(cli)
+            why = None if ok else why
+        if why:
+            ANE = None
+            a.engine_note = f"ANE engine not used: {why}"
+            if a.engine == "ane" or a.look in ane_looks:
+                print(f"engine: darktable-cli ({why})", flush=True)
+    for it in items:
+        it["engine"] = "ane" if ANE and it["raw"] and ANE.photo_ok(it["src"], a.engine == "ane") else "darktable"
+    ane_items = [it for it in items if it["engine"] == "ane"]
+    dt_items = [it for it in items if it["engine"] != "ane"]
+    if ane_items:
+        print(f"engine: Apple Neural Engine for {len(ane_items)} RAW(s), darktable-cli for {len(dt_items)}", flush=True)
+
     # baselines for full verification (RAW only; other inputs are their own baseline)
     raws = [it for it in items if it["raw"]]
     if a.verify == "full":
@@ -531,18 +584,20 @@ def main():
     sample_names = {it["name"] for it in sample}
 
     # render chunks: split procs between RAW and non-RAW groups
-    groups = [(True, [it for it in items if it["raw"]]), (False, [it for it in items if not it["raw"]])]
+    groups = [(True, [it for it in dt_items if it["raw"]]), (False, [it for it in dt_items if not it["raw"]])]
     groups = [g for g in groups if g[1]]
     mp = max([an.get("mp") or 0 for an in ans] + [24.0 if not a.auto else 0]) or 24.0
-    a.procs, a.workers, memnote = plan_parallelism(mp, a.size, a.procs, a.workers, available_gb())
+    a.procs, a.workers, memnote = plan_parallelism(mp, a.size, a.procs, a.workers, available_gb(),
+                                                   dt_files=bool(dt_items), ane_gb=ANE.mem_gb(mp) if ane_items else 0.0)
     a.memnote = memnote
     if memnote:
         print(f"parallelism: {a.procs} darktable x {a.workers} post workers ({memnote})", flush=True)
-    nprocs = max(1, min(a.procs, len(items)))
+    nprocs = max(1, min(a.procs, len(dt_items))) if dt_items else 0
+    a.procs = nprocs
     procs, chunks = [], []
-    threads = max(2, (os.cpu_count() or 8) // nprocs + 1)
+    threads = max(2, (os.cpu_count() or 8) // max(1, nprocs) + 1)
     for gi, (is_raw, its) in enumerate(groups):
-        share = max(1, round(nprocs * len(its) / len(items))) if len(groups) > 1 else nprocs
+        share = max(1, round(nprocs * len(its) / len(dt_items))) if len(groups) > 1 else nprocs
         share = min(share, len(its))
         for ci in range(share):
             sub = its[ci::share]
@@ -575,7 +630,7 @@ def main():
         return dict(name=it["name"], src=it["src"], render=str(it["_render"]),
                     final=str(out / f"{it['name']}_{a.look}.jpg"), look=a.look, amp=amp, floor=floor,
                     quality=a.quality, verify=a.verify, refs=refs, baseline=baseline, keep=a.keep_work,
-                    plan=it["plan"],
+                    plan=it["plan"], engine=it["engine"], ane=it.get("_ane_meta"),
                     thumb=str(work / f"{it['name']}_t.jpg"), thumb_base=str(work / f"{it['name']}_b.jpg"))
 
     sizes = {}
@@ -607,9 +662,46 @@ def main():
 
     results, futures, deferred = [], [], []
     with ProcessPoolExecutor(a.workers) as ex:
+        ane_thread, ane_futs, ane_failed, ane_fallback = None, [], [], False
+        if ane_items:
+            (work / "ane").mkdir()
+
+            def on_render(it, path, t):  # ANE worker thread: hand the 16-bit render to post(), like a TIFF
+                it["_render"] = path
+                it["ane_timing"] = t
+                it["_ane_meta"] = ANE.metadata(it["src"], Path(it["feed"] + ".xmp").read_text())
+                it["_picked_at"] = round(time.time() - T0, 1)
+                if it["name"] in sample_names:
+                    deferred.append(it)  # wait for its baseline
+                else:
+                    f = ex.submit(post, job_for(it, None))
+                    ane_futs.append(f)
+                    futures.append(f)
+
+            def on_fail(it, why):
+                ane_failed.append((it, why))
+
+            def gate():  # renders waiting for post() stay few: each is ~0.4 GB at 61 MP
+                while sum(not f.done() for f in ane_futs) > a.workers:
+                    time.sleep(0.05)
+
+            ane_thread = ANE.run_batch(ane_items, work / "ane", on_render, on_fail, gate)
         pending = True
         while pending:
             pending = False
+            if ane_thread is not None and ane_thread.is_alive():
+                pending = True
+            elif ane_failed and not ane_fallback:  # photos the ANE engine could not render: darktable-cli
+                ane_fallback = True
+                its = [it for it, _ in ane_failed]
+                for it, why in ane_failed:
+                    it["engine"], it["ane_error"] = "darktable", why
+                print(f"engine: ANE failed on {len(its)} photo(s), rendering them with darktable-cli "
+                      f"(first error: {ane_failed[0][1][:160]})", flush=True)
+                d = work / "r_ane_fallback"; d.mkdir()
+                p = launch(cli, [it["feed"] for it in its], None, d, a.size, a.hq, threads, template,
+                           100, d / "darktable.log", fmt="tif16")
+                procs.append(p); chunks.append(dict(proc=p, items=its, dir=d, next=0))
             for c in chunks:
                 done_proc = c["proc"].poll() is not None
                 # darktable does not render a chunk in --import order (it went backwards in

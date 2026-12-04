@@ -11,9 +11,10 @@ side-by-side comparison for you to look at.
 
 ## Requirements (darktable is a hard dependency)
 
-- **darktable 5.6.x** (tested on 5.6.2). Every photo is rendered by `darktable-cli`, and the module params are packed for darktable 5.6 module versions (`references/recipe.md`). `find_cli()` runs `darktable-cli --version`: older than 5.6 → exit with install instructions; newer → warning (the verify step catches a mismatch). It looks for `$DARKTABLE_CLI`, then `/Applications/darktable.app/Contents/MacOS/darktable-cli`, `~/Applications/darktable.app/…`, then `darktable-cli` on PATH.
+- **darktable 5.6.x** (tested on 5.6.2). `darktable-cli` renders every photo the Apple Neural Engine engine does not take (and the verify baselines; the ANE engine also reads darktable's rawspeed `cameras.xml`), and the module params are packed for darktable 5.6 module versions (`references/recipe.md`). `find_cli()` runs `darktable-cli --version`: older than 5.6 → exit with install instructions; newer → warning (the verify step catches a mismatch). It looks for `$DARKTABLE_CLI`, then `/Applications/darktable.app/Contents/MacOS/darktable-cli`, `~/Applications/darktable.app/…`, then `darktable-cli` on PATH.
 - **Install it with `./install.sh`** (repo root). On macOS (Apple silicon, macOS 14+) it downloads the official darktable 5.6.2 DMG from github.com/darktable-org, checks its SHA-256, and copies darktable.app to /Applications (else ~/Applications). It never replaces an existing darktable.app without `--force`, and with `--force` it moves the old one aside. It also installs uv (Homebrew) and links the skill into `~/.claude/skills` (and `~/.pi/agent/skills`). `./install.sh --check` only reports. Do **not** use `brew install --cask darktable`: Homebrew disabled that cask on 2026-09-01 because it fails the Gatekeeper check. Linux: the script prints Flatpak/AppImage instructions (untested).
 - `uv` to run `run.py`, `verify.py` and `batch.py` (they pull numpy and pillow; run.py also pulls `rawpy` (LibRaw) for the per-photo scene analysis). The first run also caches a darktable config in `~/.cache/fuji-film-look/` (~4 s, once). `fuji_look.py` needs only the standard library.
+- Optional, Apple Silicon Macs: the Xcode command line tools (`xcode-select --install`) for the Apple Neural Engine engine (see "Apple Neural Engine engine"); without them everything renders with darktable-cli.
 
 Set `S=~/.claude/skills/fuji-film-look/scripts` (pi sees the same folder at `~/.pi/agent/skills/fuji-film-look/scripts`).
 
@@ -46,17 +47,44 @@ Options:
 - Auto lighting is on by default (next section). `--no-auto` renders every photo with the same recipe; `--exposure 0.3` adds EV on top of the auto value (use per photo).
 - Exit code 0 means every file passed the hard checks.
 
-### Fast path on the Neural Engine (big `street` batches on the user's Mac)
-If `~/ExtDev/fuji-ane` exists, a big **street** batch of Bayer RAWs with default look knobs can run there instead:
-the same plan (`scene.py`) and darktable 5.6.2 modules ported to native ANE kernels. Measured 2026-12-04 on 331
-A7CR 61 MP RAWs: **25 min (4.5 s/photo), versus 3 h 56 min for run.py** (two darktable processes swapping on 16 GB).
-vs darktable-cli 16-bit: 63-81% of pixels identical, under 0.2% more than one 8-bit level off.
-```bash
-cd ~/ExtDev/fuji-ane && bash tests/ane_lock.sh uv run --with numpy --with pillow --with rawpy \
-  python fujiane/pipeline.py IN_DIR --raw-only -o OUT_DIR [--quality 100]
-```
-It writes `OUT_DIR/<stem>_street.jpg` plus `fuji_ane_report.json`, but no verify report or sheets. Use run.py for
-other looks, look knobs, grain, `--size`, or when the user wants the verify report. Non-RAW inputs fall back to run.py automatically.
+### Apple Neural Engine engine (`--engine auto`, default on Apple Silicon Macs)
+On an Apple Silicon Mac, run.py renders the **street** look's **Sony RAWs** (default look knobs, full size) with
+native Apple Neural Engine programs instead of darktable-cli (`scripts/ane/`, entry `ane/engine.py`):
+darktable 5.6.2's modules for that look are ported module by module to MIL programs. They are compiled in memory with
+the private AppleNeuralEngine.framework and use IOSurface I/O; no CoreML is involved. The plan (`scene.py`), the
+XMP history, and the post-processing are the same: grain, JPEG, ICC/EXIF/XMP, verify, report. The ANE hands
+post() a 16-bit render exactly like darktable's TIFF, and summary.md says which engine rendered how many photos.
+- **Speed** (M4, 16 GB, 61 MP A7CR):
+  - 331 RAWs in 25 min (4.5 s/photo) vs **3 h 56 min** with darktable-cli.
+  - 20 RAWs through run.py (q100, verify sample) in 115 s.
+  - Per photo: frontend 1.9 s, P1 1.8 s, local contrast 0.5 s, P2 1.1 s, plus tone equalizer 0.35 s and shadhi 0.25 s when the plan uses them.
+- **Accuracy vs darktable-cli's 16-bit render** (rounded to 8 bit):
+  - 63–81% of pixels identical.
+  - Under 0.2% are more than one level off.
+  - ΔE76 mean 0.12–0.26.
+  - The worst pixels are gamut-compressed neon on tone-equalizer photos.
+- **What it covers:** every module and plan correction the street look uses (exposure, black, custom-WB CAT, tone equalizer
+  sign recovery, shadows & highlights, night chroma keep, shadow lift), grain (added in post), any `--quality`,
+  `--verify`, `--no-auto`, and `--exposure`.
+- **What goes to darktable-cli** (automatically, in the same run):
+  - other looks
+  - `--strength/--brightness/--shadows/--highlights/--vignette/--local-contrast/--zone`
+  - `--size N`
+  - JPEG/PNG/TIFF inputs
+  - non-Sony RAWs under `auto`
+  - any photo the ANE engine fails on
+- `--engine ane` also tries other Bayer RAWs (unvalidated; X-Trans and other non-Bayer RAWs fail and fall back).
+  `--engine darktable` or `FUJI_LOOK_NO_ANE=1` turns the ANE off.
+- **First run:** it builds the ObjC bridge with `xcrun clang` (needs the Xcode command line tools; without them run.py
+  says so and uses darktable) and compiles ~10 ANE programs. That takes about 1–2 min once; macOS's aned caches them,
+  so later runs load them in seconds. Caches go in `~/.cache/fuji-film-look/ane` (~130 MB). On a Mac where disk is
+  tight, run `~/.local/bin/disk-reclaim --force` (if present) after many recompiles.
+- **Memory:** 2 photos in flight take ~3 GB at 61 MP, and `plan_parallelism` budgets for it.
+- **Keep the ANE port in sync with any change to the street look:**
+  - `params.py` reads `fuji_look.LOOKS`, so changes to existing knobs flow through automatically.
+  - A new module or a changed module order in `make_xmp` must also be ported to `ane/` (or excluded in
+    `engine.look_unsupported`). Otherwise the ANE output differs from darktable.
+  - Check with the fuji-ane tests (`~/ExtDev/fuji-ane`, development repo with darktable comparisons).
 
 ### Different lighting (auto, default on). Keep this when changing code
 A fixed recipe cannot suit a sunny street, a tungsten bar, a sodium-lit night street, a neon sign and a backlit portrait. `scene.py` measures every photo **before** rendering (~2–4 s per 100 RAWs, all cores) and writes **its own XMP sidecar** (`.work/links/<name>.<ext>.xmp` next to a symlink; darktable-cli applies a sidecar per `--import`, so one process still renders many photos). `python3 $S/scene.py FILES...` prints the analysis and plan without rendering.
