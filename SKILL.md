@@ -46,6 +46,18 @@ Options:
 - Auto lighting is on by default (next section). `--no-auto` renders every photo with the same recipe; `--exposure 0.3` adds EV on top of the auto value (use per photo).
 - Exit code 0 means every file passed the hard checks.
 
+### Fast path on the Neural Engine (big `street` batches on the user's Mac)
+If `~/ExtDev/fuji-ane` exists, a big **street** batch of Bayer RAWs with default look knobs can run there instead:
+the same plan (`scene.py`) and darktable 5.6.2 modules ported to native ANE kernels. Measured 2026-12-04 on 331
+A7CR 61 MP RAWs: **25 min (4.5 s/photo), versus 3 h 56 min for run.py** (two darktable processes swapping on 16 GB).
+vs darktable-cli 16-bit: 63-81% of pixels identical, under 0.2% more than one 8-bit level off.
+```bash
+cd ~/ExtDev/fuji-ane && bash tests/ane_lock.sh uv run --with numpy --with pillow --with rawpy \
+  python fujiane/pipeline.py IN_DIR --raw-only -o OUT_DIR [--quality 100]
+```
+It writes `OUT_DIR/<stem>_street.jpg` plus `fuji_ane_report.json`, but no verify report or sheets. Use run.py for
+other looks, look knobs, grain, `--size`, or when the user wants the verify report. Non-RAW inputs fall back to run.py automatically.
+
 ### Different lighting (auto, default on). Keep this when changing code
 A fixed recipe cannot suit a sunny street, a tungsten bar, a sodium-lit night street, a neon sign and a backlit portrait. `scene.py` measures every photo **before** rendering (~2–4 s per 100 RAWs, all cores) and writes **its own XMP sidecar** (`.work/links/<name>.<ext>.xmp` next to a symlink; darktable-cli applies a sidecar per `--import`, so one process still renders many photos). `python3 $S/scene.py FILES...` prints the analysis and plan without rendering.
 
